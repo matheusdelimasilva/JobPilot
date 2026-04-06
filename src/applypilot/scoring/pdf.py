@@ -1,10 +1,14 @@
 """Text-to-PDF conversion for tailored resumes and cover letters.
 
 Parses the structured text resume format, renders via an HTML/CSS template,
-and exports to PDF using headless Chromium via Playwright.
+and exports to PDF using headless Chromium via Playwright. LaTeX resumes
+are compiled via b8tex/Tectonic when available.
 """
 
 import logging
+import os
+import tempfile
+import shutil
 from pathlib import Path
 
 from applypilot.config import TAILORED_DIR
@@ -355,15 +359,95 @@ def render_pdf(html: str, output_path: str) -> None:
         browser.close()
 
 
+def render_latex_pdf(tex_path: Path, output_path: Path) -> None:
+    """Compile a LaTeX document to PDF using b8tex/Tectonic."""
+    try:
+        from b8tex import Document, TectonicCompiler
+        from b8tex.core.binary import TectonicBinary
+        from b8tex.exceptions import CompilationFailed, MissingBinaryError
+    except ImportError as e:
+        raise RuntimeError(
+            "LaTeX PDF compilation requires the 'b8tex' package in the active environment."
+        ) from e
+
+    tex_source = tex_path.read_text(encoding="utf-8")
+    cache_dir = Path(tempfile.gettempdir()) / "applypilot-b8tex-cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    cached_candidates = [
+        Path.home() / "Library" / "Caches" / "b8tex" / "tectonic",
+        Path.home() / ".cache" / "b8tex" / "tectonic",
+    ]
+    for candidate in cached_candidates:
+        if candidate.exists() and os.access(candidate, os.X_OK):
+            os.environ.setdefault("TECTONIC_PATH", str(candidate))
+            break
+
+    original_get_cache_dir = TectonicBinary._get_cache_dir
+    TectonicBinary._get_cache_dir = classmethod(lambda cls: cache_dir)
+    compiled_pdf: Path | None = None
+    try:
+        try:
+            compiler = TectonicCompiler(use_cache=False)
+            compiler.runner.limits.memory_mb = None
+            compiler.runner.limits.cpu_time_seconds = None
+            document = Document.from_string(tex_source, name=tex_path.name)
+            with tempfile.TemporaryDirectory(prefix="applypilot_tex_", dir=cache_dir) as tmpdir:
+                result = compiler.compile_document(document, workdir=Path(tmpdir))
+                pdf_path = result.pdf_path
+                if not result.success or pdf_path is None or not pdf_path.exists():
+                    errors = "; ".join(result.errors[:5]) if result.errors else "unknown compilation error"
+                    raise RuntimeError(f"LaTeX compilation failed: {errors}")
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(pdf_path, output_path)
+                compiled_pdf = output_path
+        except MissingBinaryError as e:
+            raise RuntimeError(
+                "Tectonic compiler is not installed yet. Install it with "
+                "`python -m b8tex.cli install-binary --force` in the active environment."
+            ) from e
+        except CompilationFailed as e:
+            detail = None
+            errors = getattr(e, "errors", None) or []
+            if errors:
+                detail = "; ".join(str(item) for item in errors[:3])
+            if not detail:
+                log_tail = getattr(e, "log_tail", None)
+                if log_tail:
+                    tail_lines = [line.strip() for line in str(log_tail).splitlines() if line.strip()]
+                    if tail_lines:
+                        error_lines = [line for line in tail_lines if line.lower().startswith("error:")]
+                        preferred = [
+                            line for line in error_lines
+                            if "halted on potentially-recoverable error" not in line.lower()
+                        ]
+                        if preferred:
+                            detail = preferred[0]
+                        elif error_lines:
+                            detail = error_lines[0]
+                        else:
+                            detail = tail_lines[-1]
+            if not detail:
+                detail = str(e)
+            raise RuntimeError(f"LaTeX compilation failed: {detail}") from e
+    finally:
+        TectonicBinary._get_cache_dir = original_get_cache_dir
+
+    if compiled_pdf is None or not compiled_pdf.exists():
+        raise RuntimeError("LaTeX compilation failed: compiler did not produce an output PDF")
+
+    log.info("PDF generated from LaTeX: %s", output_path)
+
+
 # ── Public API ───────────────────────────────────────────────────────────
 
 def convert_to_pdf(
     text_path: Path, output_path: Path | None = None, html_only: bool = False
 ) -> Path:
-    """Convert a text resume/cover letter to PDF.
+    """Convert a text or LaTeX resume/cover letter to PDF.
 
     Args:
-        text_path: Path to the .txt file to convert.
+        text_path: Path to the .txt or .tex file to convert.
         output_path: Optional override for the output path. Defaults to same
             name with .pdf extension.
         html_only: If True, output HTML instead of PDF.
@@ -372,6 +456,15 @@ def convert_to_pdf(
         Path to the generated PDF (or HTML) file.
     """
     text_path = Path(text_path)
+
+    if text_path.suffix == ".tex":
+        if html_only:
+            raise ValueError("html_only is not supported for LaTeX inputs")
+        out = output_path or text_path.with_suffix(".pdf")
+        out = Path(out)
+        render_latex_pdf(text_path, out)
+        return out
+
     text = text_path.read_text(encoding="utf-8")
     resume = parse_resume(text)
     html = build_html(resume)
@@ -407,12 +500,15 @@ def batch_convert(limit: int = 50) -> int:
         return 0
 
     txt_files = sorted(TAILORED_DIR.glob("*.txt"))
-    # Exclude _JOB.txt and _CL.txt files from resume conversion
-    # (they get their own conversion calls)
-    candidates = [
-        f for f in txt_files
-        if not f.name.endswith("_JOB.txt")
-    ]
+    tex_files = sorted(TAILORED_DIR.glob("*.tex"))
+    candidates = [f for f in txt_files if not f.name.endswith("_JOB.txt")]
+
+    existing_txt_stems = {f.stem for f in txt_files}
+    for tex in tex_files:
+        # If a .tex has a plain-text sibling, let the text file remain the
+        # canonical apply artifact and compile from .tex only when explicitly requested.
+        if tex.stem not in existing_txt_stems:
+            candidates.append(tex)
 
     # Filter to those without a corresponding PDF
     to_convert: list[Path] = []

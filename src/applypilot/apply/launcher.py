@@ -111,7 +111,7 @@ def acquire_job(target_url: str | None = None, min_score: int = 7,
                 FROM jobs
                 WHERE (url = ? OR application_url = ? OR application_url LIKE ? OR url LIKE ?)
                   AND tailored_resume_path IS NOT NULL
-                  AND apply_status != 'in_progress'
+                  AND (apply_status IS NULL OR apply_status != 'in_progress')
                 LIMIT 1
             """, (target_url, target_url, like, like)).fetchone()
         else:
@@ -295,7 +295,9 @@ def reset_failed() -> int:
 # ---------------------------------------------------------------------------
 
 def run_job(job: dict, port: int, worker_id: int = 0,
-            model: str = "sonnet", dry_run: bool = False) -> tuple[str, int]:
+            model: str = "sonnet", dry_run: bool = False,
+            assist_mode: bool = False,
+            resume_after_assist: bool = False) -> tuple[str, int]:
     """Spawn a Claude Code session for one job application.
 
     Returns:
@@ -315,6 +317,8 @@ def run_job(job: dict, port: int, worker_id: int = 0,
         job=job,
         tailored_resume=resume_text,
         dry_run=dry_run,
+        assist_mode=assist_mode,
+        resume_after_assist=resume_after_assist,
     )
 
     # Write per-worker MCP config
@@ -472,6 +476,16 @@ def run_job(job: dict, port: int, worker_id: int = 0,
                              last_action=f"{result_status} ({elapsed}s)")
                 return result_status.lower(), duration_ms
 
+        if "RESULT:WAITING_FOR_HUMAN:" in output:
+            for out_line in output.split("\n"):
+                if "RESULT:WAITING_FOR_HUMAN:" in out_line:
+                    reason = out_line.split("RESULT:WAITING_FOR_HUMAN:", 1)[-1].strip()
+                    reason = _clean_reason(reason) or "manual_help_needed"
+                    add_event(f"[W{worker_id}] WAITING ({elapsed}s): {reason[:30]}")
+                    update_state(worker_id, status="waiting_human",
+                                 last_action=f"WAITING: {reason[:25]}")
+                    return f"waiting_human:{reason}", duration_ms
+
         if "RESULT:FAILED" in output:
             for out_line in output.split("\n"):
                 if "RESULT:FAILED" in out_line:
@@ -548,7 +562,8 @@ def _is_permanent_failure(result: str) -> bool:
 def worker_loop(worker_id: int = 0, limit: int = 1,
                 target_url: str | None = None,
                 min_score: int = 7, headless: bool = False,
-                model: str = "sonnet", dry_run: bool = False) -> tuple[int, int]:
+                model: str = "sonnet", dry_run: bool = False,
+                assist_mode: bool = False) -> tuple[int, int]:
     """Run jobs sequentially until limit is reached or queue is empty.
 
     Args:
@@ -569,6 +584,7 @@ def worker_loop(worker_id: int = 0, limit: int = 1,
     jobs_done = 0
     empty_polls = 0
     port = BASE_CDP_PORT + worker_id
+    console = Console()
 
     while not _stop_event.is_set():
         if not continuous and jobs_done >= limit:
@@ -581,8 +597,12 @@ def worker_loop(worker_id: int = 0, limit: int = 1,
                           worker_id=worker_id)
         if not job:
             if not continuous:
-                add_event(f"[W{worker_id}] Queue empty")
-                update_state(worker_id, status="done", last_action="queue empty")
+                if target_url:
+                    add_event(f"[W{worker_id}] Target job not ready")
+                    update_state(worker_id, status="done", last_action="target job not ready")
+                else:
+                    add_event(f"[W{worker_id}] Queue empty")
+                    update_state(worker_id, status="done", last_action="queue empty")
                 break
             empty_polls += 1
             update_state(worker_id, status="idle",
@@ -601,8 +621,45 @@ def worker_loop(worker_id: int = 0, limit: int = 1,
             add_event(f"[W{worker_id}] Launching Chrome...")
             chrome_proc = launch_chrome(worker_id, port=port, headless=headless)
 
-            result, duration_ms = run_job(job, port=port, worker_id=worker_id,
-                                            model=model, dry_run=dry_run)
+            resume_after_assist = False
+            assist_attempts = 0
+            while True:
+                result, duration_ms = run_job(
+                    job,
+                    port=port,
+                    worker_id=worker_id,
+                    model=model,
+                    dry_run=dry_run,
+                    assist_mode=assist_mode,
+                    resume_after_assist=resume_after_assist,
+                )
+
+                if result.startswith("waiting_human:"):
+                    assist_attempts += 1
+                    reason = result.split(":", 1)[-1]
+                    update_state(worker_id, status="waiting_human",
+                                 last_action=f"human help: {reason[:20]}")
+                    add_event(f"[W{worker_id}] Waiting for human: {reason[:30]}")
+                    console.print()
+                    console.print(f"[bold cyan]Human intervention needed[/bold cyan] for [bold]{job['title']}[/bold]")
+                    console.print(f"Reason: {reason}")
+                    console.print("Complete the required step in the open Chrome window, then press Enter to resume.")
+                    console.print("Type `skip` to abandon this job or `fail` to mark it failed.")
+                    response = console.input("> ").strip().lower()
+                    if response == "skip":
+                        release_lock(job["url"])
+                        add_event(f"[W{worker_id}] Skipped after human assist prompt")
+                        result = "skipped"
+                        break
+                    if response == "fail":
+                        result = f"failed:human_aborted:{reason}"
+                        break
+                    if assist_attempts >= 5:
+                        result = f"failed:assist_limit_reached:{reason}"
+                        break
+                    resume_after_assist = True
+                    continue
+                break
 
             if result == "skipped":
                 release_lock(job["url"])
@@ -653,7 +710,8 @@ def worker_loop(worker_id: int = 0, limit: int = 1,
 def main(limit: int = 1, target_url: str | None = None,
          min_score: int = 7, headless: bool = False, model: str = "sonnet",
          dry_run: bool = False, continuous: bool = False,
-         poll_interval: int = 60, workers: int = 1) -> None:
+         poll_interval: int = 60, workers: int = 1,
+         assist_mode: bool = False) -> None:
     """Launch the apply pipeline.
 
     Args:
@@ -737,6 +795,7 @@ def main(limit: int = 1, target_url: str | None = None,
                     headless=headless,
                     model=model,
                     dry_run=dry_run,
+                    assist_mode=assist_mode,
                 )
             else:
                 # Multi-worker — distribute limit across workers
@@ -760,6 +819,7 @@ def main(limit: int = 1, target_url: str | None = None,
                             headless=headless,
                             model=model,
                             dry_run=dry_run,
+                            assist_mode=assist_mode,
                         ): i
                         for i in range(workers)
                     }

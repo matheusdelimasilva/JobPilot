@@ -157,6 +157,14 @@ def load_base_urls() -> dict[str, str | None]:
     return cfg.get("base_urls", {})
 
 
+def load_latex_resume_template() -> str:
+    """Load the shipped LaTeX resume template."""
+    path = CONFIG_DIR / "resume_template.tex"
+    if not path.exists():
+        raise FileNotFoundError(f"LaTeX resume template not found: {path}")
+    return path.read_text(encoding="utf-8")
+
+
 # ---------------------------------------------------------------------------
 # Default values — referenced across modules instead of magic numbers
 # ---------------------------------------------------------------------------

@@ -17,7 +17,7 @@ import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
@@ -267,9 +267,31 @@ def extract_from_json_ld(intel: dict) -> dict | None:
         if not apply_url:
             apply_url = posting.get("url")
 
+        hiring_org = posting.get("hiringOrganization")
+        company_name = None
+        if isinstance(hiring_org, dict):
+            company_name = hiring_org.get("name")
+
+        location = None
+        job_location = posting.get("jobLocation")
+        if isinstance(job_location, list) and job_location:
+            job_location = job_location[0]
+        if isinstance(job_location, dict):
+            address = job_location.get("address", {})
+            if isinstance(address, dict):
+                location_parts = [
+                    address.get("addressLocality"),
+                    address.get("addressRegion"),
+                    address.get("addressCountry"),
+                ]
+                location = ", ".join(part for part in location_parts if part)
+
         return {
             "full_description": desc_clean,
             "application_url": apply_url,
+            "title": posting.get("title") or posting.get("name"),
+            "company_name": company_name,
+            "location": location,
         }
 
     return None
@@ -533,6 +555,11 @@ def scrape_detail_page(page, url: str) -> dict:
     result: dict = {
         "full_description": None,
         "application_url": None,
+        "title": None,
+        "company_name": None,
+        "location": None,
+        "final_url": None,
+        "page_title": None,
         "status": "error",
         "tier_used": None,
         "error": None,
@@ -560,6 +587,8 @@ def scrape_detail_page(page, url: str) -> dict:
         return result
 
     intel = collect_detail_intelligence(page)
+    result["page_title"] = intel.get("page_title")
+    result["final_url"] = intel.get("final_url")
 
     # Tier 1: JSON-LD
     json_ld_result = extract_from_json_ld(intel)
@@ -604,6 +633,107 @@ def scrape_detail_page(page, url: str) -> dict:
 
     result["elapsed"] = time.time() - t0
     return result
+
+
+def _fallback_title(result: dict, url: str) -> str:
+    """Best-effort title for manually ingested URLs."""
+    if result.get("title"):
+        return str(result["title"]).strip()
+
+    page_title = (result.get("page_title") or "").strip()
+    if page_title:
+        for sep in (" | ", " - ", " :: "):
+            if sep in page_title:
+                first = page_title.split(sep)[0].strip()
+                if len(first) >= 4:
+                    return first
+        return page_title
+
+    path_part = urlparse(url).path.rstrip("/").split("/")[-1]
+    if path_part:
+        return path_part.replace("-", " ").replace("_", " ").strip()
+    return "Manual job import"
+
+
+def _fallback_site(result: dict, url: str) -> str:
+    """Best-effort site label for manually ingested URLs."""
+    if result.get("company_name"):
+        return str(result["company_name"]).strip()
+
+    host = urlparse(result.get("final_url") or url).netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return "Manual URL"
+    return host
+
+
+def enrich_job_url(target_url: str) -> dict:
+    """Enrich a single known job URL and persist the result."""
+    conn = init_db()
+    row = conn.execute("SELECT url FROM jobs WHERE url = ? LIMIT 1", (target_url,)).fetchone()
+    if not row:
+        raise ValueError(f"Job not found in database: {target_url}")
+
+    now = datetime.now(timezone.utc).isoformat()
+    with sync_playwright() as p:
+        launch_opts: dict = {"headless": True}
+        if _PROXY_CONFIG:
+            launch_opts["proxy"] = _PROXY_CONFIG["playwright"]
+        browser = p.chromium.launch(**launch_opts)
+        context = browser.new_context(user_agent=UA)
+        page = context.new_page()
+        try:
+            result = scrape_detail_page(page, target_url)
+        finally:
+            browser.close()
+
+    title = _fallback_title(result, target_url)
+    site = _fallback_site(result, target_url)
+    location = result.get("location")
+
+    if result["status"] in ("ok", "partial"):
+        conn.execute(
+            """
+            UPDATE jobs
+            SET title = COALESCE(?, title),
+                site = COALESCE(?, site),
+                location = COALESCE(?, location),
+                full_description = ?,
+                application_url = ?,
+                detail_scraped_at = ?,
+                detail_error = NULL
+            WHERE url = ?
+            """,
+            (
+                title,
+                site,
+                location,
+                result.get("full_description"),
+                result.get("application_url"),
+                now,
+                target_url,
+            ),
+        )
+    else:
+        conn.execute(
+            """
+            UPDATE jobs
+            SET title = COALESCE(?, title),
+                site = COALESCE(?, site),
+                location = COALESCE(?, location),
+                detail_scraped_at = ?,
+                detail_error = ?
+            WHERE url = ?
+            """,
+            (title, site, location, now, result.get("error", "unknown"), target_url),
+        )
+    conn.commit()
+
+    saved = conn.execute("SELECT * FROM jobs WHERE url = ? LIMIT 1", (target_url,)).fetchone()
+    payload = dict(saved) if saved else {"url": target_url}
+    payload["enrichment"] = result
+    return payload
 
 
 def scrape_site_batch(

@@ -178,3 +178,30 @@ def run_scoring(limit: int = 0, rescore: bool = False) -> dict:
         "elapsed": elapsed,
         "distribution": distribution,
     }
+
+
+def score_url(target_url: str) -> dict:
+    """Score a single enriched job URL and persist the result."""
+    resume_text = RESUME_PATH.read_text(encoding="utf-8")
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT * FROM jobs WHERE url = ? OR application_url = ? LIMIT 1",
+        (target_url, target_url),
+    ).fetchone()
+    if not row:
+        raise ValueError(f"Job not found: {target_url}")
+
+    job = dict(row)
+    if not job.get("full_description"):
+        raise ValueError(f"Job has no enriched description yet: {target_url}")
+
+    result = score_job(resume_text, job)
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE jobs SET fit_score = ?, score_reasoning = ?, scored_at = ? WHERE url = ?",
+        (result["score"], f"{result['keywords']}\n{result['reasoning']}", now, job["url"]),
+    )
+    conn.commit()
+
+    result["url"] = job["url"]
+    return result

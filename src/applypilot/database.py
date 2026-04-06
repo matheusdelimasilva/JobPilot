@@ -9,6 +9,7 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 from applypilot.config import DB_PATH
 
@@ -360,6 +361,78 @@ def store_jobs(conn: sqlite3.Connection, jobs: list[dict],
 
     conn.commit()
     return new, existing
+
+
+def _guess_site_label(url: str) -> str:
+    """Infer a human-readable site label from a job URL hostname."""
+    host = urlparse(url).netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return "Manual URL"
+
+    parts = [p for p in host.split(".") if p and p not in {"com", "io", "ai", "co", "org", "net", "jobs"}]
+    if not parts:
+        return host or "Manual URL"
+    return " ".join(part.capitalize() for part in parts[:2])
+
+
+def upsert_manual_job(url: str, title: str | None = None) -> dict:
+    """Insert or reset a single manually provided job URL for processing.
+
+    If the URL already exists, downstream stage outputs are cleared so the
+    job can be re-enriched, re-scored, and re-tailored.
+    """
+    conn = get_connection()
+    now = datetime.now(timezone.utc).isoformat()
+    site = _guess_site_label(url)
+    seeded_title = title or urlparse(url).path.rstrip("/").split("/")[-1].replace("-", " ").replace("_", " ").strip()
+    seeded_title = seeded_title or "Manual job import"
+
+    existing = conn.execute(
+        "SELECT url FROM jobs WHERE url = ? OR application_url = ? LIMIT 1",
+        (url, url),
+    ).fetchone()
+
+    if existing:
+        existing_url = existing["url"]
+        conn.execute(
+            """
+            UPDATE jobs
+            SET url = ?,
+                title = COALESCE(NULLIF(title, ''), ?),
+                site = COALESCE(NULLIF(site, ''), ?),
+                strategy = 'manual_url',
+                discovered_at = COALESCE(discovered_at, ?),
+                full_description = NULL,
+                application_url = NULL,
+                detail_scraped_at = NULL,
+                detail_error = NULL,
+                fit_score = NULL,
+                score_reasoning = NULL,
+                scored_at = NULL,
+                tailored_resume_path = NULL,
+                tailored_at = NULL,
+                tailor_attempts = 0,
+                cover_letter_path = NULL,
+                cover_letter_at = NULL,
+                cover_attempts = 0
+            WHERE url = ?
+            """,
+            (url, seeded_title, site, now, existing_url),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO jobs (url, title, site, strategy, discovered_at)
+            VALUES (?, ?, ?, 'manual_url', ?)
+            """,
+            (url, seeded_title, site, now),
+        )
+
+    conn.commit()
+    row = conn.execute("SELECT * FROM jobs WHERE url = ? LIMIT 1", (url,)).fetchone()
+    return dict(row) if row else {"url": url, "title": seeded_title, "site": site}
 
 
 def get_jobs_by_stage(conn: sqlite3.Connection | None = None,

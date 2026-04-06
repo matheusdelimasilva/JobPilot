@@ -303,3 +303,55 @@ def run_cover_letters(min_score: int = 7, limit: int = 20,
         "errors": error_count,
         "elapsed": elapsed,
     }
+
+
+def cover_url(target_url: str, validation_mode: str = "normal") -> dict:
+    """Generate a cover letter for one prepared job URL."""
+    profile = load_profile()
+    resume_text = RESUME_PATH.read_text(encoding="utf-8")
+    conn = get_connection()
+
+    row = conn.execute(
+        "SELECT * FROM jobs WHERE url = ? OR application_url = ? LIMIT 1",
+        (target_url, target_url),
+    ).fetchone()
+    if not row:
+        raise ValueError(f"Job not found: {target_url}")
+
+    job = dict(row)
+    if not job.get("tailored_resume_path"):
+        raise ValueError(f"Job has no tailored resume yet: {target_url}")
+    if not job.get("full_description"):
+        raise ValueError(f"Job has no enriched description yet: {target_url}")
+
+    letter = generate_cover_letter(resume_text, job, profile, validation_mode=validation_mode)
+
+    safe_title = re.sub(r"[^\w\s-]", "", job.get("title") or "Manual job import")[:50].strip().replace(" ", "_")
+    safe_site = re.sub(r"[^\w\s-]", "", job.get("site") or "Manual URL")[:20].strip().replace(" ", "_")
+    prefix = f"{safe_site}_{safe_title}"
+
+    cl_path = COVER_LETTER_DIR / f"{prefix}_CL.txt"
+    cl_path.write_text(letter, encoding="utf-8")
+
+    pdf_path = None
+    try:
+        from applypilot.scoring.pdf import convert_to_pdf
+        pdf_path = str(convert_to_pdf(cl_path))
+    except Exception:
+        log.debug("PDF generation failed for %s", cl_path, exc_info=True)
+
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE jobs SET cover_letter_path=?, cover_letter_at=?, "
+        "cover_attempts=COALESCE(cover_attempts,0)+1 WHERE url=?",
+        (str(cl_path), now, job["url"]),
+    )
+    conn.commit()
+
+    return {
+        "url": job["url"],
+        "path": str(cl_path),
+        "pdf_path": pdf_path,
+        "title": job.get("title"),
+        "site": job.get("site"),
+    }

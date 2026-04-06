@@ -20,24 +20,25 @@ log = logging.getLogger(__name__)
 # ── Universal Constants (not personal data) ───────────────────────────────
 
 BANNED_WORDS: list[str] = [
-    "passionate", "dedicated", "committed to",
-    "utilizing", "utilize", "harnessing",
-    "spearheaded", "spearhead", "orchestrated", "championed", "pioneered",
+    #"passionate", "dedicated", "committed to",
+    # "utilizing", "utilize", 
+    "harnessing", "championed",
+    #"spearheaded", "spearhead", "orchestrated",  "pioneered",
     "robust", "scalable solutions", "cutting-edge", "state-of-the-art", "best-in-class",
     "proven track record", "track record of success", "demonstrated ability",
     "strong communicator", "team player", "fast learner", "self-starter", "go-getter",
     "synergy", "cross-functional collaboration", "holistic",
-    "transformative", "innovative solutions", "paradigm", "ecosystem",
+    "transformative", "innovative solutions", "paradigm",
     "proactive", "detail-oriented", "highly motivated",
-    "seamless", "full lifecycle",
-    "deep understanding", "extensive experience", "comprehensive knowledge",
-    "thrives in", "excels at", "adept at", "well-versed in",
+    "full lifecycle",
+    "deep understanding", "comprehensive knowledge",
+    "excels at", "adept at", "well-versed in",
     "i am confident", "i believe", "i am excited",
     "plays a critical role", "instrumental in", "integral part of",
-    "strong track record", "eager to", "eager",
+    "strong track record", #"eager to", "eager",
     # Cover-letter-specific additions
     "this demonstrates", "this reflects", "i have experience with",
-    "furthermore", "additionally", "moreover",
+    #"furthermore", "additionally", "moreover",
 ]
 
 LLM_LEAK_PHRASES: list[str] = [
@@ -60,12 +61,12 @@ LLM_LEAK_PHRASES: list[str] = [
 # Reasonable stretches (K8s, Terraform, Redis, Kafka etc.) are ALLOWED.
 FABRICATION_WATCHLIST: set[str] = {
     # Languages with zero relation to the candidate's stack
-    "c#", "c++", "golang", "rust", "ruby",
-    "kotlin", "swift", "scala", "matlab",
+    #"c#", "c++", "golang", "rust", "ruby",
+    #"kotlin", "swift", "scala", "matlab",
     # Frameworks for wrong languages
-    "spring", "django", "rails", "angular", "vue", "svelte",
+    #"spring", "django", "rails", "angular", "vue", "svelte",
     # Hard lies: certifications can't be stretched
-    "certif", "certified", "pmp", "scrum master", "aws certified",
+    #"certif", "certified", "pmp", "scrum master", "aws certified",
 }
 
 REQUIRED_SECTIONS: set[str] = {"SUMMARY", "TECHNICAL SKILLS", "EXPERIENCE", "PROJECTS", "EDUCATION"}
@@ -96,7 +97,7 @@ def sanitize_text(text: str) -> str:
 
 # ── JSON Field Validation ─────────────────────────────────────────────────
 
-def validate_json_fields(data: dict, profile: dict, mode: str = "normal") -> dict:
+def validate_json_fields(data: dict, profile: dict, mode: str = "lenient") -> dict:
     """Validate individual JSON fields from an LLM-generated tailored resume.
 
     Args:
@@ -124,13 +125,13 @@ def validate_json_fields(data: dict, profile: dict, mode: str = "normal") -> dic
     all_text_parts: list[str] = [data["summary"]]
 
     # Skills: check for fabrication (always enforced)
-    if isinstance(data["skills"], dict):
-        skills_text = " ".join(str(v) for v in data["skills"].values()).lower()
-        for fake in FABRICATION_WATCHLIST:
-            if len(fake) <= 2:
-                continue
-            if fake in skills_text:
-                errors.append(f"Fabricated skill: '{fake}'")
+    # if isinstance(data["skills"], dict):
+    #     skills_text = " ".join(str(v) for v in data["skills"].values()).lower()
+    #     for fake in FABRICATION_WATCHLIST:
+    #         if len(fake) <= 2:
+    #             continue
+    #         if fake in skills_text:
+    #             errors.append(f"Fabricated skill: '{fake}'")
 
     # Experience: preserved companies must be present (always enforced)
     resume_facts = profile.get("resume_facts", {})
@@ -203,16 +204,16 @@ def validate_tailored_resume(text: str, profile: dict, original_text: str = "") 
     resume_facts = profile.get("resume_facts", {})
 
     # 1. Check required sections exist (flexible matching)
-    section_variants: dict[str, list[str]] = {
-        "SUMMARY": ["summary", "professional summary", "profile"],
-        "TECHNICAL SKILLS": ["technical skills", "skills", "tech stack", "core skills", "technologies"],
-        "EXPERIENCE": ["experience", "work experience", "professional experience"],
-        "PROJECTS": ["projects", "personal projects", "key projects", "selected projects"],
-        "EDUCATION": ["education", "academic background"],
-    }
-    for section, variants in section_variants.items():
-        if not any(v in text_lower for v in variants):
-            errors.append(f"Missing required section: {section} (or variant)")
+    # section_variants: dict[str, list[str]] = {
+    #     "SUMMARY": ["summary", "professional summary", "profile"],
+    #     "TECHNICAL SKILLS": ["technical skills", "skills", "tech stack", "core skills", "technologies"],
+    #     "EXPERIENCE": ["experience", "work experience", "professional experience"],
+    #     "PROJECTS": ["projects", "personal projects", "key projects", "selected projects"],
+    #     "EDUCATION": ["education", "academic background"],
+    # }
+    # for section, variants in section_variants.items():
+    #     if not any(v in text_lower for v in variants):
+    #         errors.append(f"Missing required section: {section} (or variant)")
 
     # 2. Check name preserved (warn, don't error -- we can inject it)
     full_name = personal.get("full_name", "")

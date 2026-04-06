@@ -16,7 +16,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from applypilot.config import RESUME_PATH, TAILORED_DIR, load_profile
+from applypilot.config import RESUME_PATH, TAILORED_DIR, load_latex_resume_template, load_profile
 from applypilot.database import get_connection, get_jobs_by_stage
 from applypilot.llm import get_client
 from applypilot.scoring.validator import (
@@ -30,6 +30,7 @@ from applypilot.scoring.validator import (
 log = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 5  # max cross-run retries before giving up
+VALID_TAILOR_MODES = ("json", "latex")
 
 
 # ── Prompt Builders (profile-driven) ──────────────────────────────────────
@@ -115,6 +116,68 @@ BULLETS: Strong verb + what you built + quantified impact. Vary verbs (Built, De
 ## OUTPUT: Return ONLY valid JSON. No markdown fences. No commentary. No "here is" preamble.
 
 {{"title":"Role Title","summary":"2-3 tailored sentences.","skills":{{"Languages":"...","Frameworks":"...","DevOps & Infra":"...","Databases":"...","Tools":"..."}},"experience":[{{"header":"Title at Company","subtitle":"Tech | Dates","bullets":["bullet 1","bullet 2","bullet 3","bullet 4"]}}],"projects":[{{"header":"Project Name - Description","subtitle":"Tech | Dates","bullets":["bullet 1","bullet 2"]}}],"education":"{school} | {education_level}"}}"""
+
+
+def _build_tailor_latex_prompt(profile: dict, template: str) -> str:
+    """Build the LaTeX tailoring prompt from the user's profile."""
+    boundary = profile.get("skills_boundary", {})
+    resume_facts = profile.get("resume_facts", {})
+
+    skills_lines = []
+    for category, items in boundary.items():
+        if isinstance(items, list) and items:
+            label = category.replace("_", " ").title()
+            skills_lines.append(f"{label}: {', '.join(items)}")
+    skills_block = "\n".join(skills_lines)
+
+    companies = resume_facts.get("preserved_companies", [])
+    projects = resume_facts.get("preserved_projects", [])
+    school = resume_facts.get("preserved_school", "")
+    metrics = resume_facts.get("real_metrics", [])
+    personal = profile.get("personal", {})
+    exp = profile.get("experience", {})
+
+    return f"""You are a senior technical recruiter tailoring a resume directly in LaTeX.
+
+You will receive:
+1. The candidate's original resume text
+2. The target job description
+3. A LaTeX resume template
+
+Your job is to EDIT THE TEMPLATE and return a complete LaTeX document.
+
+RULES:
+- Return ONLY valid LaTeX source, no markdown fences, no commentary
+- Return one complete self-contained .tex document and nothing else.
+- Assume this document will be compiled with Tectonic.
+- Do not add or keep pdfTeX-specific commands like \pdfgentounicode.
+- Do not use \input, \include, external files, custom fonts, or new packages.
+- Do not modify the preamble or macro definitions unless removing clearly incompatible lines.
+- Keep the same overall template structure and section order
+- Replace placeholder content with candidate-specific tailored content
+- Preserve facts, companies, schools, and metrics that are real
+- Do not invent work, degrees, certifications, or tools outside the candidate's background
+- Keep it concise enough to fit on one page when rendered
+- Escape LaTeX special characters when needed
+- Do NOT use \\input, \\include, external files, or custom packages beyond what is already in the template
+- Keep contact info factual:
+  - Full name: {personal.get("full_name", "")}
+  - Email: {personal.get("email", "")}
+  - Phone: {personal.get("phone", "")}
+  - GitHub: {personal.get("github_url", "")}
+  - LinkedIn: {personal.get("linkedin_url", "")}
+- Education level: {exp.get("education_level", "")}
+- Preserved school: {school or "N/A"}
+- Preserved companies: {", ".join(companies) if companies else "N/A"}
+- Preserved projects: {", ".join(projects) if projects else "N/A"}
+- Real metrics: {", ".join(metrics) if metrics else "N/A"}
+
+ALLOWED SKILLS BOUNDARY:
+{skills_block}
+
+LATEX TEMPLATE TO EDIT:
+{template}
+"""
 
 
 def _build_judge_prompt(profile: dict) -> str:
@@ -216,6 +279,66 @@ def extract_json(raw: str) -> dict:
             pass
 
     raise ValueError("No valid JSON found in LLM response")
+
+
+def extract_latex(raw: str) -> str:
+    """Extract LaTeX source from a model response."""
+    raw = raw.strip()
+    if "```" in raw:
+        for part in raw.split("```")[1::2]:
+            part = part.strip()
+            if part.startswith(("latex", "tex")):
+                part = part.split("\n", 1)[1] if "\n" in part else ""
+            if "\\documentclass" in part and "\\begin{document}" in part:
+                return part.strip()
+
+    if "\\documentclass" in raw and "\\begin{document}" in raw:
+        start = raw.find("\\documentclass")
+        end = raw.rfind("\\end{document}")
+        if end != -1:
+            end += len("\\end{document}")
+            return raw[start:end].strip()
+        return raw[start:].strip()
+
+    raise ValueError("No valid LaTeX document found in LLM response")
+
+
+def latex_to_text(latex: str) -> str:
+    """Best-effort plain-text extraction from a LaTeX resume."""
+    text = latex
+    replacements = [
+        (r"\\textbf\{([^}]*)\}", r"\1"),
+        (r"\\textit\{([^}]*)\}", r"\1"),
+        (r"\\underline\{([^}]*)\}", r"\1"),
+        (r"\\href\{[^}]*\}\{([^}]*)\}", r"\1"),
+        (r"\\url\{([^}]*)\}", r"\1"),
+        (r"\\item", "- "),
+        (r"\\hfill", " "),
+        (r"\\,", " "),
+        (r"\\&", "&"),
+    ]
+    for pattern, repl in replacements:
+        text = re.sub(pattern, repl, text)
+
+    text = re.sub(r"\\begin\{[^}]+\}", "\n", text)
+    text = re.sub(r"\\end\{[^}]+\}", "\n", text)
+    text = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?(?:\{[^{}]*\})?", " ", text)
+    text = text.replace("{", "").replace("}", "")
+    text = text.replace("%", "")
+    lines = [line.strip() for line in text.splitlines()]
+    lines = [line for line in lines if line]
+    return "\n".join(lines)
+
+
+def sanitize_latex_document(latex: str) -> str:
+    """Remove risky or unsupported external-file references from LaTeX."""
+    lines: list[str] = []
+    for line in latex.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("\\input{") or stripped.startswith("\\include{"):
+            continue
+        lines.append(line)
+    return "\n".join(lines).strip() + "\n"
 
 
 # ── Resume Assembly (profile-driven header) ──────────────────────────────
@@ -346,7 +469,8 @@ def judge_tailored_resume(
 
 def tailor_resume(
     resume_text: str, job: dict, profile: dict,
-    max_retries: int = 3, validation_mode: str = "normal",
+    max_retries: int = 3, validation_mode: str = "lenient",
+    tailor_mode: str = "json",
 ) -> tuple[str, dict]:
     """Generate a tailored resume via JSON output + fresh context on each retry.
 
@@ -367,8 +491,11 @@ def tailor_resume(
                           lenient -- banned words ignored; LLM judge skipped
 
     Returns:
-        (tailored_text, report) where report contains validation details.
+        (tailored_output, report) where report contains validation details.
     """
+    if tailor_mode not in VALID_TAILOR_MODES:
+        raise ValueError(f"Unsupported tailor_mode: {tailor_mode}")
+
     job_text = (
         f"TITLE: {job['title']}\n"
         f"COMPANY: {job['site']}\n"
@@ -379,11 +506,16 @@ def tailor_resume(
     report: dict = {
         "attempts": 0, "validator": None, "judge": None,
         "status": "pending", "validation_mode": validation_mode,
+        "tailor_mode": tailor_mode,
     }
     avoid_notes: list[str] = []
     tailored = ""
     client = get_client()
-    tailor_prompt_base = _build_tailor_prompt(profile)
+    tailor_prompt_base = (
+        _build_tailor_prompt(profile)
+        if tailor_mode == "json"
+        else _build_tailor_latex_prompt(profile, load_latex_resume_template())
+    )
 
     for attempt in range(max_retries + 1):
         report["attempts"] = attempt + 1
@@ -397,34 +529,52 @@ def tailor_resume(
 
         messages = [
             {"role": "system", "content": prompt},
-            {"role": "user", "content": f"ORIGINAL RESUME:\n{resume_text}\n\n---\n\nTARGET JOB:\n{job_text}\n\nReturn the JSON:"},
+            {"role": "user", "content": (
+                f"ORIGINAL RESUME:\n{resume_text}\n\n---\n\nTARGET JOB:\n{job_text}\n\n"
+                f"Return the {'JSON' if tailor_mode == 'json' else 'LaTeX document'}:"
+            )},
         ]
 
         raw = client.chat(messages, max_tokens=2048, temperature=0.4)
 
-        # Parse JSON from response
-        try:
-            data = extract_json(raw)
-        except ValueError:
-            avoid_notes.append("Output was not valid JSON. Return ONLY a JSON object, nothing else.")
-            continue
-
-        # Layer 1: Validate JSON fields
-        validation = validate_json_fields(data, profile, mode=validation_mode)
-        report["validator"] = validation
-
-        if not validation["passed"]:
-            # Only retry if there are hard errors (warnings never block)
-            avoid_notes.extend(validation["errors"])
-            if attempt < max_retries:
+        if tailor_mode == "json":
+            try:
+                data = extract_json(raw)
+            except ValueError:
+                avoid_notes.append("Output was not valid JSON. Return ONLY a JSON object, nothing else.")
                 continue
-            # Last attempt — assemble whatever we got
-            tailored = assemble_resume_text(data, profile)
-            report["status"] = "failed_validation"
-            return tailored, report
 
-        # Assemble text (header injected by code, em dashes auto-fixed)
-        tailored = assemble_resume_text(data, profile)
+            validation = validate_json_fields(data, profile, mode=validation_mode)
+            report["validator"] = validation
+
+            if not validation["passed"]:
+                avoid_notes.extend(validation["errors"])
+                if attempt < max_retries:
+                    continue
+                tailored = assemble_resume_text(data, profile)
+                report["status"] = "failed_validation"
+                return tailored, report
+
+            tailored = assemble_resume_text(data, profile)
+            judge_text = tailored
+        else:
+            try:
+                tailored = sanitize_latex_document(extract_latex(raw))
+            except ValueError:
+                avoid_notes.append("Output was not valid LaTeX. Return ONLY a complete LaTeX document.")
+                continue
+
+            plain_text = latex_to_text(tailored)
+            validation = validate_tailored_resume(plain_text, profile, resume_text)
+            report["validator"] = validation
+
+            if not validation["passed"]:
+                avoid_notes.extend(validation["errors"])
+                if attempt < max_retries:
+                    continue
+                report["status"] = "failed_validation"
+                return tailored, report
+            judge_text = plain_text
 
         # Layer 2: LLM judge (catches subtle fabrication) — skipped in lenient mode
         if validation_mode == "lenient":
@@ -432,7 +582,7 @@ def tailor_resume(
             report["status"] = "approved"
             return tailored, report
 
-        judge = judge_tailored_resume(resume_text, tailored, job.get("title", ""), profile)
+        judge = judge_tailored_resume(resume_text, judge_text, job.get("title", ""), profile)
         report["judge"] = judge
 
         if not judge["passed"]:
@@ -456,7 +606,8 @@ def tailor_resume(
 # ── Batch Entry Point ────────────────────────────────────────────────────
 
 def run_tailoring(min_score: int = 7, limit: int = 20,
-                  validation_mode: str = "normal") -> dict:
+                  validation_mode: str = "normal",
+                  tailor_mode: str = "json") -> dict:
     """Generate tailored resumes for high-scoring jobs.
 
     Args:
@@ -477,8 +628,20 @@ def run_tailoring(min_score: int = 7, limit: int = 20,
         log.info("No untailored jobs with score >= %d.", min_score)
         return {"approved": 0, "failed": 0, "errors": 0, "elapsed": 0.0}
 
-    TAILORED_DIR.mkdir(parents=True, exist_ok=True)
     log.info("Tailoring resumes for %d jobs (score >= %d)...", len(jobs), min_score)
+    return _run_tailoring_jobs(conn, jobs, profile, resume_text, validation_mode, tailor_mode)
+
+
+def _run_tailoring_jobs(
+    conn,
+    jobs: list[dict],
+    profile: dict,
+    resume_text: str,
+    validation_mode: str,
+    tailor_mode: str,
+) -> dict:
+    """Shared tailoring implementation for batch and one-off flows."""
+    TAILORED_DIR.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     completed = 0
     results: list[dict] = []
@@ -488,18 +651,23 @@ def run_tailoring(min_score: int = 7, limit: int = 20,
         completed += 1
         try:
             tailored, report = tailor_resume(resume_text, job, profile,
-                                             validation_mode=validation_mode)
+                                             validation_mode=validation_mode,
+                                             tailor_mode=tailor_mode)
 
-            # Build safe filename prefix
-            safe_title = re.sub(r"[^\w\s-]", "", job["title"])[:50].strip().replace(" ", "_")
-            safe_site = re.sub(r"[^\w\s-]", "", job["site"])[:20].strip().replace(" ", "_")
+            safe_title = re.sub(r"[^\w\s-]", "", job.get("title") or "Manual job import")[:50].strip().replace(" ", "_")
+            safe_site = re.sub(r"[^\w\s-]", "", job.get("site") or "Manual URL")[:20].strip().replace(" ", "_")
             prefix = f"{safe_site}_{safe_title}"
 
-            # Save tailored resume text
             txt_path = TAILORED_DIR / f"{prefix}.txt"
-            txt_path.write_text(tailored, encoding="utf-8")
+            tex_path = TAILORED_DIR / f"{prefix}.tex"
+            if tailor_mode == "latex":
+                tex_path.write_text(tailored, encoding="utf-8")
+                txt_path.write_text(latex_to_text(tailored), encoding="utf-8")
+                stored_path = tex_path
+            else:
+                txt_path.write_text(tailored, encoding="utf-8")
+                stored_path = txt_path
 
-            # Save job description for traceability
             job_path = TAILORED_DIR / f"{prefix}_JOB.txt"
             job_desc = (
                 f"Title: {job['title']}\n"
@@ -511,33 +679,39 @@ def run_tailoring(min_score: int = 7, limit: int = 20,
             )
             job_path.write_text(job_desc, encoding="utf-8")
 
-            # Save validation report
             report_path = TAILORED_DIR / f"{prefix}_REPORT.json"
             report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
-            # Generate PDF for approved resumes (best-effort)
-            # "approved_with_judge_warning" is also a success — resume was generated.
             pdf_path = None
             if report["status"] in ("approved", "approved_with_judge_warning"):
                 try:
                     from applypilot.scoring.pdf import convert_to_pdf
-                    pdf_path = str(convert_to_pdf(txt_path))
+                    pdf_input = tex_path if tailor_mode == "latex" else txt_path
+                    pdf_path = str(convert_to_pdf(pdf_input))
                 except Exception:
                     log.debug("PDF generation failed for %s", txt_path, exc_info=True)
 
             result = {
                 "url": job["url"],
-                "path": str(txt_path),
+                "path": str(stored_path),
+                "text_path": str(txt_path),
+                "tex_path": str(tex_path) if tailor_mode == "latex" else None,
                 "pdf_path": pdf_path,
+                "report_path": str(report_path),
                 "title": job["title"],
                 "site": job["site"],
                 "status": report["status"],
                 "attempts": report["attempts"],
+                "validator": report.get("validator"),
+                "judge": report.get("judge"),
+                "tailor_mode": tailor_mode,
             }
         except Exception as e:
             result = {
                 "url": job["url"], "title": job["title"], "site": job["site"],
                 "status": "error", "attempts": 0, "path": None, "pdf_path": None,
+                "report_path": None, "validator": None, "judge": None,
+                "text_path": None, "tex_path": None, "tailor_mode": tailor_mode,
             }
             log.error("%d/%d [ERROR] %s -- %s", completed, len(jobs), job["title"][:40], e)
 
@@ -555,7 +729,6 @@ def run_tailoring(min_score: int = 7, limit: int = 20,
             result["title"][:40],
         )
 
-    # Persist to DB: increment attempt counter for ALL, save path only for approved
     now = datetime.now(timezone.utc).isoformat()
     _success_statuses = {"approved", "approved_with_judge_warning"}
     for r in results:
@@ -587,4 +760,31 @@ def run_tailoring(min_score: int = 7, limit: int = 20,
         "failed": stats.get("failed_validation", 0) + stats.get("failed_judge", 0),
         "errors": stats.get("error", 0),
         "elapsed": elapsed,
+        "results": results,
     }
+
+
+def tailor_url(target_url: str, validation_mode: str = "normal", tailor_mode: str = "json") -> dict:
+    """Tailor a resume for one scored job URL, regardless of score threshold."""
+    profile = load_profile()
+    resume_text = RESUME_PATH.read_text(encoding="utf-8")
+    conn = get_connection()
+
+    row = conn.execute(
+        "SELECT * FROM jobs WHERE url = ? OR application_url = ? LIMIT 1",
+        (target_url, target_url),
+    ).fetchone()
+    if not row:
+        raise ValueError(f"Job not found: {target_url}")
+
+    job = dict(row)
+    if not job.get("full_description"):
+        raise ValueError(f"Job has no enriched description yet: {target_url}")
+    # if job.get("fit_score") is None:
+    #     raise ValueError(f"Job has not been scored yet: {target_url}")
+
+    result = _run_tailoring_jobs(conn, [job], profile, resume_text, validation_mode, tailor_mode)
+    for item in result.get("results", []):
+        if item["url"] == job["url"]:
+            return item
+    raise ValueError(f"Tailoring did not produce an output for: {target_url}")

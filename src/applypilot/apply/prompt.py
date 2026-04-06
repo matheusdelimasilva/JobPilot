@@ -419,7 +419,9 @@ If CapSolver genuinely failed (errorId > 0):
 
 def build_prompt(job: dict, tailored_resume: str,
                  cover_letter: str | None = None,
-                 dry_run: bool = False) -> str:
+                 dry_run: bool = False,
+                 assist_mode: bool = False,
+                 resume_after_assist: bool = False) -> str:
     """Build the full instruction prompt for the apply agent.
 
     Loads the user profile and search config internally. All personal data
@@ -513,7 +515,33 @@ def build_prompt(job: dict, tailored_resume: str,
     else:
         submit_instruction = "BEFORE clicking Submit/Apply, take a snapshot and review EVERY field on the page. Verify all data matches the APPLICANT PROFILE and TAILORED RESUME -- name, email, phone, location, work auth, resume uploaded, cover letter if applicable. If anything is wrong or missing, fix it FIRST. Only click Submit after confirming everything is correct."
 
-    prompt = f"""You are an autonomous job application agent. Your ONE mission: get this candidate an interview. You have all the information and tools. Think strategically. Act decisively. Submit the application.
+    assist_section = ""
+    if assist_mode:
+        assist_section = """== ASSIST MODE ==
+If you hit a blocker that a human can quickly resolve in the live browser session, DO NOT fail immediately.
+
+Human-resolvable blockers include:
+- email verification or account activation links
+- one-time MFA or verification codes
+- consent or acknowledgment clicks a human must perform
+- account creation steps that require inbox interaction outside the browser tools
+
+When blocked by one of these, stop and output exactly:
+RESULT:WAITING_FOR_HUMAN:brief_reason
+
+Examples:
+- RESULT:WAITING_FOR_HUMAN:activate_account_from_email
+- RESULT:WAITING_FOR_HUMAN:enter_mfa_code
+- RESULT:WAITING_FOR_HUMAN:complete_email_verification
+
+When you are resumed after human intervention, first inspect the CURRENT page state. Continue from where the browser is now. Only navigate back to the job URL if the current page is clearly unrelated or broken.
+"""
+
+    resume_note = ""
+    if resume_after_assist:
+        resume_note = "\nA human may have just intervened in this browser session. Inspect the current page first and resume from there."
+
+    prompt = f"""You are an autonomous job application agent. Your ONE mission: get this candidate an interview. You have all the information and tools. Think strategically. Act decisively. Submit the application.{resume_note}
 
 == JOB ==
 URL: {job.get('application_url') or job['url']}
@@ -557,8 +585,10 @@ If something unexpected happens and these instructions don't cover it, figure it
 
 {screening_section}
 
+{assist_section}
+
 == STEP-BY-STEP ==
-1. browser_navigate to the job URL.
+1. {"browser_snapshot the current page first. If it is clearly unrelated to this application, browser_navigate to the job URL. Otherwise continue from the current state." if resume_after_assist else "browser_navigate to the job URL."}
 2. browser_snapshot to read the page. Then run CAPTCHA DETECT (see CAPTCHA section). If a CAPTCHA is found, solve it before continuing.
 3. LOCATION CHECK. Read the page for location info. If not eligible, output RESULT and stop.
 4. Find and click the Apply button. If email-only (page says "email resume to X"):
@@ -573,7 +603,7 @@ If something unexpected happens and these instructions don't cover it, figure it
    5e. Sign in failed? Try sign up with same email and password.
    5f. Need email verification? Use search_emails + read_email to get the code.
    5g. After login, run browser_tabs action "list" again. Switch back to the application tab if needed.
-   5h. All failed? Output RESULT:FAILED:login_issue. Do not loop.
+   5h. All failed? If ASSIST MODE and this looks human-resolvable, output RESULT:WAITING_FOR_HUMAN:login_help_needed. Otherwise output RESULT:FAILED:login_issue. Do not loop.
 6. Upload resume. ALWAYS upload fresh -- delete any existing resume first, then browser_file_upload with the PDF path above. This is the tailored resume for THIS job. Non-negotiable.
 7. Upload cover letter if there's a field for it. Text field -> paste the cover letter text. File upload -> use the cover letter PDF path.
 8. Check ALL pre-filled fields. ATS systems parse your resume and auto-fill -- it's often WRONG.
@@ -589,6 +619,7 @@ RESULT:APPLIED -- submitted successfully
 RESULT:EXPIRED -- job closed or no longer accepting applications
 RESULT:CAPTCHA -- blocked by unsolvable captcha
 RESULT:LOGIN_ISSUE -- could not sign in or create account
+RESULT:WAITING_FOR_HUMAN:reason -- human intervention needed, then this session can resume
 RESULT:FAILED:not_eligible_location -- onsite outside acceptable area, no remote option
 RESULT:FAILED:not_eligible_work_auth -- requires unauthorized work location
 RESULT:FAILED:reason -- any other failure (brief reason)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Optional
 
 import typer
@@ -97,6 +98,11 @@ def run(
             "lenient: banned words ignored, LLM judge skipped (fastest, fewest API calls)."
         ),
     ),
+    tailor_mode: str = typer.Option(
+        "json",
+        "--tailor-mode",
+        help="Resume tailoring mode: json (current behavior) or latex (template-driven LaTeX output).",
+    ),
 ) -> None:
     """Run pipeline stages: discover, enrich, score, tailor, cover, pdf."""
     _bootstrap()
@@ -120,12 +126,20 @@ def run(
         from applypilot.config import check_tier
         check_tier(2, "AI scoring/tailoring")
 
+    from applypilot.scoring.tailor import VALID_TAILOR_MODES
+
     # Validate the --validation flag value
     valid_modes = ("strict", "normal", "lenient")
     if validation not in valid_modes:
         console.print(
             f"[red]Invalid --validation value:[/red] '{validation}'. "
             f"Choose from: {', '.join(valid_modes)}"
+        )
+        raise typer.Exit(code=1)
+    if tailor_mode not in VALID_TAILOR_MODES:
+        console.print(
+            f"[red]Invalid --tailor-mode value:[/red] '{tailor_mode}'. "
+            f"Choose from: {', '.join(VALID_TAILOR_MODES)}"
         )
         raise typer.Exit(code=1)
 
@@ -136,10 +150,165 @@ def run(
         stream=stream,
         workers=workers,
         validation_mode=validation,
+        tailor_mode=tailor_mode,
     )
 
     if result.get("errors"):
         raise typer.Exit(code=1)
+
+
+@app.command()
+def add_url(
+    job_posting_url: str = typer.Argument(..., help="Job posting URL to ingest and tailor."),
+    validation: str = typer.Option(
+        "normal",
+        "--validation",
+        help="Validation strictness for resume tailoring: strict, normal, or lenient.",
+    ),
+    headless: bool = typer.Option(False, "--headless", help="Run browser automation headlessly during apply."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Fill the application without clicking final submit."),
+    model: str = typer.Option("haiku", "--model", "-m", help="Claude model name for auto-apply."),
+    assist: bool = typer.Option(False, "--assist", help="Pause for human intervention during apply when needed."),
+    tailor_mode: str = typer.Option(
+        "json",
+        "--tailor-mode",
+        help="Resume tailoring mode: json (current behavior) or latex (template-driven LaTeX output).",
+    ),
+) -> None:
+    """Add one job URL, tailor a resume, pause for review, then continue to apply."""
+    _bootstrap()
+
+    from applypilot.scoring.tailor import VALID_TAILOR_MODES
+
+    valid_modes = ("strict", "normal", "lenient")
+    if validation not in valid_modes:
+        console.print(
+            f"[red]Invalid --validation value:[/red] '{validation}'. "
+            f"Choose from: {', '.join(valid_modes)}"
+        )
+        raise typer.Exit(code=1)
+    if tailor_mode not in VALID_TAILOR_MODES:
+        console.print(
+            f"[red]Invalid --tailor-mode value:[/red] '{tailor_mode}'. "
+            f"Choose from: {', '.join(VALID_TAILOR_MODES)}"
+        )
+        raise typer.Exit(code=1)
+
+    from applypilot.config import check_tier
+    from applypilot.database import upsert_manual_job
+    from applypilot.enrichment.detail import enrich_job_url
+    from applypilot.scoring.cover_letter import cover_url
+    from applypilot.scoring.pdf import convert_to_pdf
+    from applypilot.scoring.scorer import score_url
+    from applypilot.scoring.tailor import latex_to_text, tailor_url
+
+    check_tier(2, "manual URL tailoring")
+
+    seeded = upsert_manual_job(job_posting_url)
+    console.print(f"[cyan]Added job URL:[/cyan] {seeded['url']}")
+
+    enriched = enrich_job_url(job_posting_url)
+    enrichment = enriched.get("enrichment", {})
+    if enrichment.get("status") not in ("ok", "partial") or not enriched.get("full_description"):
+        detail_error = enrichment.get("error") or enriched.get("detail_error") or "enrichment failed"
+        console.print(f"[red]Could not enrich job posting:[/red] {detail_error}")
+        raise typer.Exit(code=1)
+
+    # don't score if add_url 
+    score = 10 #score_url(job_posting_url)
+    #console.print(f"[cyan]Score:[/cyan] {score['score']}/10")
+
+    tailored = tailor_url(job_posting_url, validation_mode=validation, tailor_mode=tailor_mode)
+
+    # don't 
+    # if tailored["status"] not in {"approved", "approved_with_judge_warning"} or not tailored.get("path"):
+    #     details: list[str] = []
+    #     validator = tailored.get("validator") or {}
+    #     judge = tailored.get("judge") or {}
+
+    #     validator_errors = validator.get("errors") or []
+    #     validator_warnings = validator.get("warnings") or []
+    #     judge_issues = judge.get("issues")
+
+    #     if validator_errors:
+    #         details.extend(validator_errors)
+    #     elif judge_issues and judge_issues != "none":
+    #         details.append(str(judge_issues))
+    #     elif validator_warnings:
+    #         details.extend(validator_warnings)
+
+    #     detail_text = "; ".join(str(item) for item in details) if details else tailored["status"]
+    #     console.print(f"[red]Tailoring failed:[/red] {detail_text}")
+    #     if tailored.get("report_path"):
+    #         console.print(f"[yellow]Report:[/yellow] {tailored['report_path']}")
+    #     if tailored.get("path"):
+    #         console.print(f"[yellow]Draft resume:[/yellow] {tailored['path']}")
+    #     raise typer.Exit(code=1)
+
+    resume_path = Path(tailored["path"])
+    review_path = Path(tailored.get("text_path") or tailored["path"])
+    resume_text = review_path.read_text(encoding="utf-8")
+
+    # console.print()
+    # console.print("[bold]Tailored Resume[/bold]")
+    # console.print(resume_text)
+    # console.print()
+    console.print(f"[cyan]Resume file:[/cyan] {resume_path}")
+    if tailored.get("text_path") and tailored["text_path"] != tailored["path"]:
+        console.print(f"[cyan]Review text:[/cyan] {tailored['text_path']}")
+    if tailored.get("tex_path"):
+        console.print("[dim]In LaTeX mode, edit the .tex source file. ApplyPilot will regenerate the plain-text sibling and PDF from it before continuing.[/dim]")
+    else:
+        console.print("[dim]You can edit the generated resume before continuing. The PDF will be regenerated from this text file.[/dim]")
+
+    proceed = typer.confirm(
+        "After reviewing or editing the resume, continue with cover letter generation and application?",
+        default=False,
+    )
+    if not proceed:
+        console.print(f"[green]Stopped after tailoring.[/green] Resume saved at: {resume_path}")
+        return
+
+    check_tier(3, "auto-apply from add-url")
+
+    try:
+        pdf_source = resume_path
+        if tailored.get("tex_path") and tailored.get("text_path"):
+            tex_source = resume_path.read_text(encoding="utf-8")
+            Path(tailored["text_path"]).write_text(latex_to_text(tex_source), encoding="utf-8")
+        pdf_path = convert_to_pdf(pdf_source)
+        console.print(f"[cyan]Resume PDF refreshed:[/cyan] {pdf_path}")
+    except Exception as e:
+        console.print(f"[red]Could not regenerate resume PDF:[/red] {e}")
+        raise typer.Exit(code=1)
+
+    try:
+        cover = cover_url(job_posting_url, validation_mode=validation)
+        console.print(f"[cyan]Cover letter:[/cyan] {cover['path']}")
+    except Exception as e:
+        console.print(f"[yellow]Cover letter skipped:[/yellow] {e}")
+
+    from applypilot.apply.launcher import main as apply_main
+
+    console.print("\n[bold blue]Launching Auto-Apply[/bold blue]")
+    console.print(f"  Target:   {job_posting_url}")
+    console.print(f"  Model:    {model}")
+    console.print(f"  Headless: {headless}")
+    console.print(f"  Dry run:  {dry_run}")
+    console.print(f"  Assist:   {assist}")
+    console.print()
+
+    apply_main(
+        limit=1,
+        target_url=job_posting_url,
+#        min_score=score["score"],
+        headless=headless,
+        model=model,
+        dry_run=dry_run,
+        continuous=False,
+        workers=1,
+        assist_mode=assist,
+    )
 
 
 @app.command()
@@ -152,6 +321,7 @@ def apply(
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview actions without submitting."),
     headless: bool = typer.Option(False, "--headless", help="Run browsers in headless mode."),
     url: Optional[str] = typer.Option(None, "--url", help="Apply to a specific job URL."),
+    assist: bool = typer.Option(False, "--assist", help="Pause for human intervention during apply when needed."),
     gen: bool = typer.Option(False, "--gen", help="Generate prompt file for manual debugging instead of running."),
     mark_applied: Optional[str] = typer.Option(None, "--mark-applied", help="Manually mark a job URL as applied."),
     mark_failed: Optional[str] = typer.Option(None, "--mark-failed", help="Manually mark a job URL as failed (provide URL)."),
@@ -185,6 +355,13 @@ def apply(
         return
 
     # --- Full apply mode ---
+
+    if assist and workers != 1:
+        console.print("[red]--assist currently supports only --workers 1.[/red]")
+        raise typer.Exit(code=1)
+    if assist and continuous:
+        console.print("[red]--assist does not support --continuous yet.[/red]")
+        raise typer.Exit(code=1)
 
     # Check 1: Tier 3 required (Claude Code CLI + Chrome)
     check_tier(3, "auto-apply")
@@ -240,6 +417,7 @@ def apply(
     console.print(f"  Model:    {model}")
     console.print(f"  Headless: {headless}")
     console.print(f"  Dry run:  {dry_run}")
+    console.print(f"  Assist:   {assist}")
     if url:
         console.print(f"  Target:   {url}")
     console.print()
@@ -253,6 +431,7 @@ def apply(
         dry_run=dry_run,
         continuous=continuous,
         workers=workers,
+        assist_mode=assist,
     )
 
 
